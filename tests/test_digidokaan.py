@@ -125,4 +125,5 @@ def test_aghaje_routes_digidokaan_tracking(monkeypatch):
     assert main.courier_label_for_tracking("", "22322367960798") == "DigiDokaan"
     assert main.courier_label_for_tracking("DigiDokaan", "173019568699") == "TCS"
     assert not main.is_digidokaan_tracking("LE123456")
-    assert main.summarize_tracking_result("22317469504278", [])["status"] == "Tracking unavailable"
+    assert main.summarize_tracking_result("22317469504278", [])["status"] == "Booked"
+    assert main.summarize_tracking_result("173019652512", [])["status"] == "Booked"
