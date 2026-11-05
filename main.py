@@ -53,6 +53,7 @@ from shopify_protected_data import (
 from digidokaan import (
     fetch_tracking_history as fetch_digidokaan_tracking_history,
     fetch_tracking_status as fetch_digidokaan_tracking_status,
+    is_tcs_tracking,
 )
 
 
@@ -102,6 +103,7 @@ def is_digidokaan_tracking(tracking_number, courier_name=""):
     courier = str(courier_name or "").casefold().replace(" ", "").replace("-", "")
     return (
         (len(normalized) in {14, 15} and normalized.startswith("223"))
+        or is_tcs_tracking(normalized)
         or (bool(normalized) and "digidokaan" in courier)
     )
 
@@ -122,6 +124,8 @@ def is_postex_tracking(tracking_number="", courier_name=""):
 
 def courier_label_for_tracking(courier_name="", tracking_number=""):
     if is_digidokaan_tracking(tracking_number, courier_name):
+        if is_tcs_tracking(tracking_number):
+            return "TCS"
         return "DigiDokaan"
     if is_leopards_tracking(tracking_number):
         return "Leopards"

@@ -101,6 +101,11 @@ def configuration():
     return values
 
 
+def is_tcs_tracking(tracking_number):
+    normalized = re.sub(r"\D", "", str(tracking_number or ""))
+    return len(normalized) == 12 and normalized.startswith("17")
+
+
 def _clean_status(value):
     return re.sub(r"^shipment\s*[-–—:]\s*", "", str(value or "").strip(), flags=re.IGNORECASE).strip()
 
@@ -245,6 +250,52 @@ async def _public_tracking_history(session, tracking_number):
         return []
 
 
+async def _tcs_tracking_history(session, tracking_number):
+    """Read live TCS checkpoints through the same public bridge as tcsexpress.com."""
+    try:
+        payload = {
+            "body": {
+                "url": "trackapinew",
+                "type": "GET",
+                "headers": {},
+                "payload": {},
+                "param": f"consignee={tracking_number}",
+            }
+        }
+        async with session.post(
+            "https://www.tcsexpress.com/apibridge",
+            json=payload,
+            headers={"Accept": "application/json", "Origin": "https://www.tcsexpress.com"},
+            timeout=ClientTimeout(total=20),
+            ssl=_SSL_CONTEXT,
+        ) as response:
+            body = await response.json(content_type=None)
+        data = body.get("responseData") if isinstance(body, dict) else None
+        checkpoints = data.get("checkpoints") if isinstance(data, dict) else None
+        shipment_info = data.get("shipmentinfo") if isinstance(data, dict) else None
+        if response.status != 200 or not isinstance(checkpoints, list):
+            return []
+        shipment = shipment_info[0] if isinstance(shipment_info, list) and shipment_info else {}
+        history = []
+        for event in reversed(checkpoints):
+            if not isinstance(event, dict) or not str(event.get("status") or "").strip():
+                continue
+            history.append({
+                "ConsignmentNo": tracking_number,
+                "TransactionDate": event.get("datetime") or "",
+                "ProcessDescForPortal": event.get("status") or "",
+                "ReasonDesc": "",
+                "ConsigneeName": shipment.get("consignee") or "",
+                "ConsigneeAddress": "",
+                "ContactNo": "",
+                "ConsigneeCity": shipment.get("destination") or "",
+            })
+        return history
+    except Exception as error:
+        print(f"TCS tracking unavailable for {tracking_number}: {error}")
+        return []
+
+
 def _cached_status(tracking_number):
     cached = _status_cache.get(tracking_number)
     if cached and cached[1] > time.monotonic():
@@ -268,6 +319,9 @@ async def fetch_tracking_status(session, tracking_number):
     normalized = re.sub(r"\D", "", str(tracking_number or ""))
     if not normalized:
         return None
+    if is_tcs_tracking(normalized):
+        history = await _tcs_tracking_history(session, normalized)
+        return history[-1].get("ProcessDescForPortal") if history else None
     cached = _cached_status(normalized)
     if cached:
         return cached
@@ -299,6 +353,8 @@ async def fetch_tracking_history(session, tracking_number):
     config = configuration()
     if not normalized:
         return []
+    if is_tcs_tracking(normalized):
+        return await _tcs_tracking_history(session, normalized)
     if not config:
         return await _public_tracking_history(session, normalized)
     try:

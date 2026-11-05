@@ -93,6 +93,27 @@ class DigiDokaanTrackingTests(IsolatedAsyncioTestCase):
         self.assertEqual(history[-1]["ConsigneeName"], "Umair Nasir")
         self.assertEqual(history[-1]["ConsigneeCity"], "Islamabad")
 
+    async def test_tcs_public_bridge_returns_latest_checkpoint(self):
+        session = FakeSession([({
+            "isSuccess": True,
+            "responseData": {
+                "shipmentinfo": [{"consignee": "Shakeel Ahmed Khan", "destination": "GUJARKHAN"}],
+                "checkpoints": [
+                    {"datetime": "Thursday Nov 05, 2026 12:18", "status": "Recipient Refused To Accept"},
+                    {"datetime": "Thursday Nov 05, 2026 11:44", "status": "Out For Delivery"},
+                    {"datetime": "Wednesday Nov 4, 2026 18:30", "status": "Shipment Picked Up"},
+                ],
+            },
+        },)])
+
+        history = await digidokaan._tcs_tracking_history(session, "173019568699")
+
+        self.assertEqual([event["ProcessDescForPortal"] for event in history], [
+            "Shipment Picked Up", "Out For Delivery", "Recipient Refused To Accept"
+        ])
+        self.assertEqual(history[-1]["ConsigneeCity"], "GUJARKHAN")
+        self.assertEqual(session.calls[0][1]["json"]["body"]["param"], "consignee=173019568699")
+
 
 def test_aghaje_routes_digidokaan_tracking(monkeypatch):
     monkeypatch.setenv("INITIALIZE_APP", "false")
@@ -100,6 +121,8 @@ def test_aghaje_routes_digidokaan_tracking(monkeypatch):
 
     assert main.is_digidokaan_tracking("22322367960798")
     assert main.is_digidokaan_tracking("22320269504284")
+    assert main.is_digidokaan_tracking("173019568699")
     assert main.courier_label_for_tracking("", "22322367960798") == "DigiDokaan"
+    assert main.courier_label_for_tracking("DigiDokaan", "173019568699") == "TCS"
     assert not main.is_digidokaan_tracking("LE123456")
     assert main.summarize_tracking_result("22317469504278", [])["status"] == "Tracking unavailable"
