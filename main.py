@@ -3198,10 +3198,14 @@ def automatic_tracking_refresh_loop():
         start_tracking_summaries_background_refresh(active_tracking_numbers_from_orders(order_details))
 
 
+def initial_order_sync():
+    reload_orders(preserve_existing_on_partial=True)
+
+
 if os.getenv("INITIALIZE_APP", "true").lower() != "false":
     init_db()
     setup_shopify()
-    reload_orders()
+    threading.Thread(target=initial_order_sync, daemon=True).start()
     threading.Thread(target=automatic_tracking_refresh_loop, daemon=True).start()
 
 
