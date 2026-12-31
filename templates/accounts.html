@@ -108,6 +108,10 @@
       <p>Daily cashbook, ledgers, profit/loss, and category reporting for AghaJe.</p>
     </div>
     <div class="accounts-actions">
+      <form action="/accounts" method="post">
+        <input type="hidden" name="nonce" value="{{ session.archive_nonce }}">
+        <button name="action" value="archive_june">Archive 28 June entries and reset ledger</button>
+      </form>
       <a class="accounts-button" href="/admin_portal">Admin Portal</a>
       <a class="accounts-button" href="#vendors">Vendor bills</a>
       <button class="accounts-button primary" type="button" onclick="document.getElementById('transactionForm').scrollIntoView({behavior:'smooth', block:'start'});">Add Transaction</button>
