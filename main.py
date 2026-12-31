@@ -1,4 +1,5 @@
 import asyncio
+from uuid import uuid4
 import base64
 import hashlib
 import hmac
@@ -29,6 +30,7 @@ from markupsafe import Markup
 
 from db import (
     create_account_transaction,
+    record_vendor_entry,
     delete_order_status,
     get_accounts_page_data,
     get_app_setting,
@@ -52,7 +54,6 @@ from shopify_protected_data import (
 )
 from digidokaan import (
     fetch_tracking_history as fetch_digidokaan_tracking_history,
-    fetch_tracking_status as fetch_digidokaan_tracking_status,
     is_tcs_tracking,
 )
 
@@ -79,7 +80,7 @@ POSTEX_PAYMENT_STATUS_CACHE_SETTING_KEY = "postex_payment_status_cache_v1"
 inventory_item_cost_cache = {}
 TRACKING_REFRESH_SYNC_LIMIT = int(os.getenv("TRACKING_REFRESH_SYNC_LIMIT", "24"))
 TRACKING_REFRESH_BACKGROUND_LIMIT = int(os.getenv("TRACKING_REFRESH_BACKGROUND_LIMIT", "250"))
-TRACKING_REFRESH_FRESH_SECONDS = int(os.getenv("TRACKING_REFRESH_FRESH_SECONDS", "1800"))
+TRACKING_REFRESH_FRESH_SECONDS = int(os.getenv("TRACKING_REFRESH_FRESH_SECONDS", "45"))
 TRACKING_REFRESH_SYNC_DEADLINE_SECONDS = float(os.getenv("TRACKING_REFRESH_SYNC_DEADLINE_SECONDS", "16"))
 TRACKING_REFRESH_BACKGROUND_DEADLINE_SECONDS = float(os.getenv("TRACKING_REFRESH_BACKGROUND_DEADLINE_SECONDS", "90"))
 TRACKING_REFRESH_PER_SHIPMENT_TIMEOUT_SECONDS = float(os.getenv("TRACKING_REFRESH_PER_SHIPMENT_TIMEOUT_SECONDS", "8"))
@@ -177,7 +178,7 @@ def normalize_status_bucket(status):
         return "RETURNED TO SHIPPER"
     if "BEING RETURN" in upper or "OUT FOR RETURN" in upper or "RETURN SUBMISSION" in upper:
         return "Being Return"
-    if "UNDELIVERED" in upper:
+    if "UNDELIVERED" in upper or "REFUSED TO ACCEPT" in upper:
         return "Undelivered"
     if "OUT FOR DELIVERY" in upper:
         return "Out For Delivery"
@@ -603,7 +604,8 @@ def get_tracking_summary_cached(tracking_number, ttl_seconds=300):
     except Exception as error:
         print(f"Could not fetch tracking summary for {tracking_number}: {error}")
         return cached.get("summary") if cached else None
-    tracking_summary_cache[cache_key] = {"fetched_at": now, "summary": summary}
+    if data and not summary.get("fallback"):
+        tracking_summary_cache[cache_key] = {"fetched_at": now, "summary": summary}
     return summary
 
 
@@ -1016,6 +1018,8 @@ def apply_tracking_summary_to_order_cache(tracking_number, summary):
 
 
 def remember_tracking_summary(tracking_number, summary, fetched_at=None):
+    if summary and summary.get("fallback"):
+        return
     tracking_number = str(tracking_number or "").strip()
     if not tracking_number or not summary:
         return
@@ -1059,6 +1063,8 @@ def refresh_tracking_summaries_sync(
                             timeout=TRACKING_REFRESH_PER_SHIPMENT_TIMEOUT_SECONDS,
                         )
                         summary = summarize_tracking_result(tracking_number, data)
+                        if summary.get("fallback"):
+                            return
                     except Exception as error:
                         print(f"Could not refresh tracking summary for {tracking_number}: {error}")
                         return
@@ -1172,11 +1178,7 @@ async def fetch_tracking_data(session_obj, tracking_number):
     if not tracking_number or tracking_number == "N/A":
         return {}
     if is_digidokaan_tracking(tracking_number):
-        history = await fetch_digidokaan_tracking_history(session_obj, tracking_number)
-        if history:
-            return history
-        status = await fetch_digidokaan_tracking_status(session_obj, tracking_number)
-        return [{"ProcessDescForPortal": status}] if status else []
+        return await fetch_digidokaan_tracking_history(session_obj, tracking_number)
     if is_leopards_tracking(tracking_number):
         api_key = os.getenv("LEOPARD_API_KEY")
         api_password = os.getenv("LEOPARD_PASSWORD") or os.getenv("LEOPARD_API_PASSWORD")
@@ -1278,6 +1280,10 @@ def summarize_tracking_result(tracking_number, data):
         first = data[0]
         last = data[-1]
         status = last.get("ProcessDescForPortal") or "Booked"
+        if is_digidokaan_tracking(tracking_number):
+            cached = get_tracking_summary_cache_only(tracking_number)
+            if cached and normalize_status_bucket(status) == "Booked" and not is_pending_line_item_status(cached["status"]):
+                return dict(cached, fallback=True)
         return {
             "status": status,
             "name": first.get("ConsigneeName") or "",
@@ -1286,7 +1292,8 @@ def summarize_tracking_result(tracking_number, data):
             "city": first.get("ConsigneeCity") or "",
         }
     if is_digidokaan_tracking(tracking_number):
-        return {"status": "Booked", "name": "", "address": "", "phone": "", "city": ""}
+        cached = get_tracking_summary_cache_only(tracking_number)
+        return dict(cached or {"status": "Booked", "name": "", "address": "", "phone": "", "city": ""}, fallback=True)
     return {"status": "Booked", "name": "", "address": "", "phone": "", "city": ""}
 
 
@@ -1311,6 +1318,8 @@ async def process_line_item(session_obj, line_item, fulfillments):
                     print(f"Error fetching tracking for {tracking_number}: {error}")
                     data = {}
                 summary = summarize_tracking_result(tracking_number, data)
+                if data and is_digidokaan_tracking(tracking_number):
+                    remember_tracking_summary(tracking_number, summary)
                 tracking_info.append(
                     {
                         "tracking_number": tracking_number,
@@ -2639,13 +2648,7 @@ def refresh_data():
 
 @app.route("/track/<tracking_num>")
 def display_tracking(tracking_num):
-    async def run_lookup():
-        async with aiohttp.ClientSession() as session_obj:
-            if is_digidokaan_tracking(tracking_num):
-                return await fetch_digidokaan_tracking_history(session_obj, tracking_num)
-            return await fetch_tracking_data(session_obj, tracking_num)
-
-    data = asyncio.run(run_lookup())
+    data = fetch_tracking_data_sync(tracking_num)
     summary = summarize_tracking_result(tracking_num, data)
     remember_tracking_summary(tracking_num, summary)
     matched_order = find_shopify_order_by_tracking_number(tracking_num)
@@ -2660,8 +2663,20 @@ def tracking_summary(tracking_num):
         return jsonify({"success": False, "error": str(error)}), 500
 
 
+def refresh_pending_tracking():
+    numbers = normalize_tracking_numbers(
+        item.get("tracking_number") for order in order_details
+        for item in order.get("line_items", []) if is_pending_line_item_status(item.get("status"))
+    )
+    refresh_tracking_summaries_sync(numbers, limit=TRACKING_REFRESH_SYNC_LIMIT,
+                                    fresh_seconds=TRACKING_REFRESH_FRESH_SECONDS)
+    if len(numbers) > TRACKING_REFRESH_SYNC_LIMIT:
+        start_tracking_summaries_background_refresh(numbers[TRACKING_REFRESH_SYNC_LIMIT:])
+
+
 @app.route("/pending")
 def pending_orders():
+    refresh_pending_tracking()
     all_orders, pending_items, summary = build_pending_items_table_data()
     return render_template("pending.html", all_orders=all_orders, pending_items=pending_items, summary=summary)
 
@@ -2773,6 +2788,9 @@ def accounts():
     error_message = ""
     if request.method == "POST":
         try:
+            if request.form.get("action") == "vendor":
+                record_vendor_entry(request.form)
+                return redirect(url_for("accounts", saved="vendor", _anchor="vendors"))
             create_account_transaction(request.form)
             return redirect(url_for("accounts", saved="1"))
         except Exception as error:
@@ -2792,14 +2810,16 @@ def accounts():
             "monthly": [],
             "category_breakdown": [],
             "category_breakdown_by_kind": {"income": [], "expense": []},
-            "agha_ledger": {"balance": 0, "investment_total": 0, "withdrawal_total": 0, "rows": []},
+            "partner_ledgers": {},
             "ledgers": [],
         }
-    return render_template("accounts.html", data=data, notice=notice, error_message=error_message)
+    return render_template("accounts.html", data=data, notice=notice, error_message=error_message,
+                           vendor_request_id=str(uuid4()))
 
 
 @app.route("/orders")
 def pending_orders_mobile():
+    refresh_pending_tracking()
     return render_template("orders.html", all_orders=build_pending_orders_mobile_data(), employee_portal_mode=False)
 
 
@@ -3172,9 +3192,17 @@ def check_restart_times():
         time.sleep(30)
 
 
-init_db()
-setup_shopify()
-reload_orders()
+def automatic_tracking_refresh_loop():
+    while True:
+        time.sleep(max(300, int(os.getenv("TRACKING_AUTO_REFRESH_SECONDS", "3600"))))
+        start_tracking_summaries_background_refresh(active_tracking_numbers_from_orders(order_details))
+
+
+if os.getenv("INITIALIZE_APP", "true").lower() != "false":
+    init_db()
+    setup_shopify()
+    reload_orders()
+    threading.Thread(target=automatic_tracking_refresh_loop, daemon=True).start()
 
 
 if __name__ == "__main__":

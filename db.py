@@ -30,12 +30,13 @@ def _ensure_app_settings_table(cur):
     )
 
 
-ACCOUNT_DEFAULTS = ("Bank", "Agha")
+PARTNERS = ("Agha", "Haider")
+ACCOUNT_DEFAULTS = ("Bank", *PARTNERS)
 
 ACCOUNT_CATEGORY_DEFAULTS = {
     "income": {
         "Sales": ("Call Courier", "Leopard", "Lahore", "Other"),
-        "Owner Investment": ("Agha",),
+        "Owner Investment": PARTNERS,
         "Other": ("Adjustment",),
     },
     "expense": {
@@ -45,7 +46,7 @@ ACCOUNT_CATEGORY_DEFAULTS = {
         "Website & Marketing": ("Facebook", "Shopify", "Other"),
         "Salary": ("Employee Salary",),
         "Office Expense": ("Rent", "Utilities", "Other"),
-        "Profit Withdrawal": ("Agha",),
+        "Profit Withdrawal": PARTNERS,
         "Refund": ("Refund",),
         "Other": ("Other",),
     },
@@ -112,6 +113,21 @@ def _ensure_accounts_tables(cur):
         )
         """
     )
+
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS vendor_entries (
+            id BIGSERIAL PRIMARY KEY,
+            vendor_id INTEGER NOT NULL REFERENCES accounts_subcategories(id),
+            tx_date DATE NOT NULL,
+            movement TEXT NOT NULL CHECK (movement IN ('opening','bill','payment')),
+            amount NUMERIC(14,2) NOT NULL CHECK (amount > 0),
+            note TEXT NOT NULL,
+            transaction_id INTEGER UNIQUE REFERENCES accounts_transactions(id),
+            request_id UUID UNIQUE NOT NULL,
+            CHECK ((movement = 'payment') = (transaction_id IS NOT NULL))
+        )
+    """)
 
 
 def ensure_accounts_schema():
@@ -302,6 +318,82 @@ def set_app_setting(key: str, value: str):
         return False
 
 
+def vendor_ledgers(cur):
+    cur.execute("""
+        SELECT s.id, s.name FROM accounts_subcategories s
+        JOIN accounts_categories c ON c.id = s.category_id
+        WHERE c.kind='expense' AND c.name='Product Cost' AND s.name <> 'Other'
+        ORDER BY lower(s.name)
+    """)
+    vendors = {v["id"]: dict(v, balance=Decimal(0), rows=[]) for v in cur.fetchall()}
+    cur.execute("""
+        SELECT e.*, a.name AS account FROM vendor_entries e
+        LEFT JOIN accounts_transactions t ON t.id=e.transaction_id
+        LEFT JOIN accounts_accounts a ON a.id=t.account_id
+        ORDER BY e.tx_date, e.id
+    """)
+    for row in cur.fetchall():
+        vendor = vendors[row["vendor_id"]]
+        vendor["balance"] += -row["amount"] if row["movement"] == "payment" else row["amount"]
+        vendor["rows"].append(dict(row, balance=vendor["balance"]))
+    return list(vendors.values())
+
+
+def record_vendor_entry(form):
+    if not ensure_accounts_schema():
+        raise RuntimeError("Accounts database unavailable.")
+    name = " ".join(form.get("vendor", "").split())
+    movement = form.get("movement")
+    if not name or name.lower() == "other" or movement not in ("opening", "bill", "payment"):
+        raise ValueError("Choose a named vendor and entry type.")
+    amount = Decimal(form.get("amount") or "0")
+    if not amount.is_finite() or not 0 < amount < 10**12 or amount != amount.quantize(Decimal(".01")):
+        raise ValueError("Enter a positive amount with up to two decimal places.")
+    day = date.fromisoformat(form.get("tx_date", ""))
+    note = form.get("note", "").strip()
+    with get_conn() as conn, conn.cursor() as cur:
+        # Serialize vendor creation and balance checks, including concurrent payments.
+        cur.execute("SELECT id FROM accounts_categories WHERE kind='expense' AND name='Product Cost' FOR UPDATE")
+        category = cur.fetchone()[0]
+        cur.execute("SELECT 1 FROM vendor_entries WHERE request_id=%s", (form["request_id"],))
+        if cur.fetchone():
+            return
+        cur.execute("SELECT id, name FROM accounts_subcategories WHERE category_id=%s AND lower(name)=lower(%s)",
+                    (category, name))
+        vendor = cur.fetchone()
+        if not vendor:
+            cur.execute("INSERT INTO accounts_subcategories(category_id,name) VALUES (%s,%s) RETURNING id,name",
+                        (category, name))
+            vendor = cur.fetchone()
+        vendor_id, name = vendor
+        cur.execute("SELECT movement, tx_date FROM vendor_entries WHERE vendor_id=%s", (vendor_id,))
+        existing = cur.fetchall()
+        if movement == "opening" and existing:
+            raise ValueError("Enter the opening balance before the first bill or payment.")
+        if any(kind == "opening" and day < start for kind, start in existing):
+            raise ValueError("Choose a date on or after the opening balance.")
+        transaction_id = None
+        if movement == "payment":
+            cur.execute("""
+                INSERT INTO accounts_transactions(tx_date,kind,account_id,category_id,subcategory_id,amount,note)
+                VALUES (%s,'expense',%s,%s,%s,%s,%s) RETURNING id
+            """, (day, int(form["account_id"]), category, vendor_id, amount, f"Vendor payment · {name} {note}".strip()))
+            transaction_id = cur.fetchone()[0]
+        cur.execute("""
+            INSERT INTO vendor_entries(vendor_id,tx_date,movement,amount,note,transaction_id,request_id)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
+        """, (vendor_id, day, movement, amount, note, transaction_id, form["request_id"]))
+        if movement == "payment":
+            cur.execute("""
+                SELECT MIN(balance) FROM (
+                    SELECT SUM(CASE WHEN movement='payment' THEN -amount ELSE amount END)
+                        OVER (ORDER BY tx_date,id) AS balance FROM vendor_entries WHERE vendor_id=%s
+                ) totals
+            """, (vendor_id,))
+            if cur.fetchone()[0] < 0:
+                raise ValueError("Payment exceeds the vendor payable. Check the amount and date.")
+
+
 def get_accounts_page_data():
     if not ensure_accounts_schema():
         return None
@@ -310,6 +402,7 @@ def get_accounts_page_data():
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("SELECT id, name, opening_balance FROM accounts_accounts ORDER BY id")
                 accounts = [dict(row) for row in cur.fetchall()]
+                vendors = vendor_ledgers(cur)
 
                 cur.execute(
                     """
@@ -445,11 +538,12 @@ def get_accounts_page_data():
                             (t.kind = 'income' AND c.name = 'Owner Investment')
                             OR (t.kind = 'expense' AND c.name = 'Profit Withdrawal')
                         )
-                        AND (s.name IS NULL OR s.name = 'Agha')
+                        AND (s.name IS NULL OR s.name IN %s)
                     ORDER BY t.tx_date, t.id
-                    """
+                    """,
+                    (PARTNERS,),
                 )
-                agha_rows = [dict(row) for row in cur.fetchall()]
+                partner_rows = [dict(row) for row in cur.fetchall()]
 
                 cur.execute(
                     """
@@ -488,29 +582,23 @@ def get_accounts_page_data():
         for ledger in ledgers.values():
             ledger["rows"].reverse()
 
-        agha_balance = 0.0
-        agha_investment_total = 0.0
-        agha_withdrawal_total = 0.0
-        agha_ledger_rows = []
-        for row in agha_rows:
-            amount = _money(row["amount"])
-            income = amount if row["kind"] == "income" else 0.0
-            expense = amount if row["kind"] == "expense" else 0.0
-            agha_investment_total += income
-            agha_withdrawal_total += expense
-            agha_balance += income - expense
-            item = dict(row)
-            item["income"] = income
-            item["expense"] = expense
-            item["running_balance"] = agha_balance
-            agha_ledger_rows.append(item)
-        agha_ledger_rows.reverse()
-        agha_ledger = {
-            "balance": agha_balance,
-            "investment_total": agha_investment_total,
-            "withdrawal_total": agha_withdrawal_total,
-            "rows": agha_ledger_rows,
+        partner_ledgers = {
+            name: {"balance": Decimal(0), "investment_total": Decimal(0),
+                   "withdrawal_total": Decimal(0), "rows": []}
+            for name in PARTNERS
         }
+        for row in partner_rows:
+            # Legacy transactions without a partner belonged to Agha.
+            ledger = partner_ledgers[row["subcategory_name"] or "Agha"]
+            income = row["amount"] if row["kind"] == "income" else 0
+            expense = row["amount"] if row["kind"] == "expense" else 0
+            ledger["investment_total"] += income
+            ledger["withdrawal_total"] += expense
+            ledger["balance"] += income - expense
+            ledger["rows"].append(dict(row, income=income, expense=expense,
+                                       running_balance=ledger["balance"]))
+        for ledger in partner_ledgers.values():
+            ledger["rows"].reverse()
 
         category_breakdown_by_kind = {
             "income": [row for row in category_breakdown if row.get("kind") == "income"],
@@ -524,13 +612,6 @@ def get_accounts_page_data():
                         row[key] = float(value)
                     elif isinstance(value, date):
                         row[key] = value.isoformat()
-        for row in agha_ledger["rows"]:
-            for key, value in list(row.items()):
-                if isinstance(value, Decimal):
-                    row[key] = float(value)
-                elif isinstance(value, date):
-                    row[key] = value.isoformat()
-
         for key, value in list(summary.items()):
             if isinstance(value, Decimal):
                 summary[key] = float(value)
@@ -545,7 +626,8 @@ def get_accounts_page_data():
             "monthly": monthly,
             "category_breakdown": category_breakdown,
             "category_breakdown_by_kind": category_breakdown_by_kind,
-            "agha_ledger": agha_ledger,
+            "partner_ledgers": partner_ledgers,
+            "vendors": vendors,
             "ledgers": list(ledgers.values()),
         }
     except Exception as e:
@@ -575,10 +657,12 @@ def create_account_transaction(payload):
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT kind FROM accounts_categories WHERE id = %s", (category_id,))
+            cur.execute("SELECT kind, name FROM accounts_categories WHERE id = %s", (category_id,))
             row = cur.fetchone()
             if not row or row[0] != kind:
                 raise ValueError("Selected category does not match the transaction type.")
+            if row[1] in ("Owner Investment", "Profit Withdrawal") and not subcategory_id:
+                raise ValueError("Select a partner.")
             if subcategory_id:
                 cur.execute(
                     "SELECT 1 FROM accounts_subcategories WHERE id = %s AND category_id = %s",

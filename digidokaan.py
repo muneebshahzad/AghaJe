@@ -7,6 +7,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 
 import certifi
+import trax
 from aiohttp import ClientTimeout
 
 
@@ -118,7 +119,8 @@ def _event_timestamp(event):
         return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
     except ValueError:
         pass
-    for pattern in ("%d/%m/%Y %I:%M %p", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M:%S"):
+    for pattern in ("%d/%m/%Y %I:%M %p", "%d/%m/%Y %H:%M", "%d/%m/%Y %H:%M:%S",
+                    "%d-%m-%Y %H:%M:%S", "%A %b %d, %Y %H:%M", "%d-%m-%Y %I:%M %p"):
         try:
             return datetime.strptime(raw, pattern).timestamp()
         except ValueError:
@@ -217,8 +219,10 @@ async def _order_detail(session, tracking_number, config):
         return None, None
     order = next(
         (row for row in rows if re.sub(r"\D", "", str(row.get("tracking_no") or "")) == tracking_number),
-        rows[0],
+        None,
     )
+    if not order:
+        return None, None
     order_id = str(order.get("order_id") or "").strip()
     if not order_id:
         return order, None
@@ -320,7 +324,7 @@ async def fetch_tracking_status(session, tracking_number):
     if not normalized:
         return None
     if is_tcs_tracking(normalized):
-        history = await _tcs_tracking_history(session, normalized)
+        history = await fetch_tracking_history(session, normalized)
         return history[-1].get("ProcessDescForPortal") if history else None
     cached = _cached_status(normalized)
     if cached:
@@ -348,23 +352,52 @@ async def fetch_tracking_status(session, tracking_number):
 
 
 async def fetch_tracking_history(session, tracking_number):
-    """Return DigiDokaan events in the portal's existing history shape."""
+    """Compare independent sources, keeping completed results if one times out."""
+    digits = re.sub(r"\D", "", str(tracking_number or ""))
+    if not digits:
+        return []
+    sources = [_public_tracking_history]
+    if configuration():
+        sources.insert(0, _merchant_history)
+    if is_tcs_tracking(digits):
+        sources.append(_tcs_tracking_history)
+    elif trax.is_trax_tracking_number(digits):
+        sources.append(trax.fetch_public_tracking_history)
+    results = await asyncio.gather(
+        *(asyncio.wait_for(source(session, digits), timeout=6) for source in sources),
+        return_exceptions=True,
+    )
+    def timestamp(event):
+        return _event_timestamp({"date_time": event.get("TransactionDate")}) or 0
+
+    histories = []
+    for rows in results:
+        if not isinstance(rows, list):
+            continue
+        valid = [row for row in rows if row.get("ProcessDescForPortal")
+                 and str(row.get("ConsignmentNo")) == digits]
+        if valid:
+            histories.append(sorted(valid, key=timestamp))
+    return max(histories, key=lambda h: (timestamp(h[-1]), len(h)), default=[])
+
+
+async def _merchant_history(session, tracking_number):
     normalized = re.sub(r"\D", "", str(tracking_number or ""))
     config = configuration()
     if not normalized:
         return []
-    if is_tcs_tracking(normalized):
-        return await _tcs_tracking_history(session, normalized)
     if not config:
-        return await _public_tracking_history(session, normalized)
+        return []
     try:
         order, detail_body = await _order_detail(session, normalized, config)
         data = detail_body.get("data") if isinstance(detail_body, dict) else None
         detail = data.get("order_detail") if isinstance(data, dict) else None
         tracking = data.get("tracking_response") if isinstance(data, dict) else None
         events = tracking.get("data") if isinstance(tracking, dict) else None
-        if not isinstance(detail, dict) or not isinstance(events, list):
-            return await _public_tracking_history(session, normalized)
+        detail = detail if isinstance(detail, dict) else {}
+        if not isinstance(events, list) or not events:
+            status = _display_status(detail_body, _clean_status((order or {}).get("courier_status")))
+            return [{"ConsignmentNo": normalized, "ProcessDescForPortal": status}] if status else []
         history = []
         for event in reversed(events):
             if not isinstance(event, dict) or not str(event.get("status") or "").strip():
@@ -382,4 +415,4 @@ async def fetch_tracking_history(session, tracking_number):
         return history
     except Exception as error:
         print(f"DigiDokaan tracking history unavailable for {normalized}: {error}")
-        return await _public_tracking_history(session, normalized)
+        return []

@@ -8,7 +8,7 @@
 {% set category_groups = data.category_breakdown_by_kind or {'income': [], 'expense': []} %}
 {% set income_categories = category_groups.income or [] %}
 {% set expense_categories = category_groups.expense or [] %}
-{% set agha_ledger = data.agha_ledger or {'balance': 0, 'investment_total': 0, 'withdrawal_total': 0, 'rows': []} %}
+
 
 <style>
   #main { min-height: 0; max-height: 100vh; overflow-y: auto !important; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
@@ -109,6 +109,7 @@
     </div>
     <div class="accounts-actions">
       <a class="accounts-button" href="/admin_portal">Admin Portal</a>
+      <a class="accounts-button" href="#vendors">Vendor bills</a>
       <button class="accounts-button primary" type="button" onclick="document.getElementById('transactionForm').scrollIntoView({behavior:'smooth', block:'start'});">Add Transaction</button>
     </div>
   </div>
@@ -264,26 +265,27 @@
           </div>
         </div>
 
+        {% for partner, ledger in data.partner_ledgers.items() %}
         <div class="agha-ledger-card">
           <div class="agha-ledger-head">
             <div class="agha-ledger-metric">
-              <div class="label">Agha investment</div>
-              <div class="value positive">Rs {{ agha_ledger.investment_total|format_number }}</div>
+              <div class="label">{{ partner }} investment</div>
+              <div class="value positive">Rs {{ ledger.investment_total|format_number }}</div>
             </div>
             <div class="agha-ledger-metric">
-              <div class="label">Agha withdrawal</div>
-              <div class="value negative">Rs {{ agha_ledger.withdrawal_total|format_number }}</div>
+              <div class="label">{{ partner }} withdrawal</div>
+              <div class="value negative">Rs {{ ledger.withdrawal_total|format_number }}</div>
             </div>
             <div class="agha-ledger-metric">
-              <div class="label">Net Agha ledger</div>
-              <div class="value {% if agha_ledger.balance < 0 %}negative{% else %}positive{% endif %}">Rs {{ agha_ledger.balance|format_number }}</div>
+              <div class="label">Net {{ partner }} ledger</div>
+              <div class="value {% if ledger.balance < 0 %}negative{% else %}positive{% endif %}">Rs {{ ledger.balance|format_number }}</div>
             </div>
           </div>
           <div class="table-wrap">
             <table class="accounts-table">
               <thead><tr><th>Date</th><th>Movement</th><th>Account</th><th>Note</th><th>Investment</th><th>Withdrawal</th><th>Balance</th></tr></thead>
               <tbody>
-                {% for row in agha_ledger.rows[:8] %}
+                {% for row in ledger.rows[:8] %}
                   <tr>
                     <td>{{ row.tx_date }}</td>
                     <td>{{ row.category_name }}{% if row.subcategory_name %} · {{ row.subcategory_name }}{% endif %}</td>
@@ -294,16 +296,92 @@
                     <td class="money {% if row.running_balance < 0 %}negative{% else %}positive{% endif %}">Rs {{ row.running_balance|format_number }}</td>
                   </tr>
                 {% else %}
-                  <tr><td colspan="7"><div class="empty-state">No Agha investment or withdrawal entries yet.</div></td></tr>
+                  <tr><td colspan="7"><div class="empty-state">No {{ partner }} investment or withdrawal entries yet.</div></td></tr>
                 {% endfor %}
               </tbody>
             </table>
           </div>
         </div>
+        {% endfor %}
       </div>
     </section>
   </div>
 
+  {% if data.vendors is defined %}
+  {% set vendors = data.vendors %}
+  {% macro rupees(n) %}Rs {{ "{:,.2f}".format(n).removesuffix(".00") }}{% endmacro %}
+  <section class="accounts-panel" id="vendors" style="margin:16px 0">
+    <div class="panel-head">
+      <div>
+        <h2>Vendor bills</h2>
+        <p>Enter an opening balance first for existing debt. Only payments reduce cash and count as Product Cost expenses.</p>
+      </div>
+      <strong>Total payable · {{ rupees(vendors|sum(attribute='balance')) }}</strong>
+    </div>
+    {% if request.args.get('saved') == 'vendor' %}<div class="notice">Vendor entry saved.</div>{% endif %}
+    <form class="panel-body form-grid" method="post" action="/accounts">
+      <input type="hidden" name="action" value="vendor">
+      <input type="hidden" name="request_id" value="{{ vendor_request_id }}">
+      <div class="form-field">
+        <label for="vendorName">Vendor</label>
+        <input id="vendorName" name="vendor" list="vendorNames" placeholder="Select or type a new vendor" required autocomplete="off">
+        <datalist id="vendorNames">{% for v in vendors %}<option value="{{ v.name }}">{{ rupees(v.balance) }} payable</option>{% endfor %}</datalist>
+      </div>
+      <div class="form-field">
+        <label for="movement">Entry type</label>
+        <select name="movement" id="movement">
+          <option value="bill">Credit bill (+)</option>
+          <option value="payment">Payment (−)</option>
+          <option value="opening">Opening payable (+)</option>
+        </select>
+      </div>
+      <div class="form-field"><label for="vendorDay">Date</label>
+        <input type="date" id="vendorDay" name="tx_date" value="{{ now.strftime('%Y-%m-%d') }}" required>
+      </div>
+      <div class="form-field"><label for="vendorAmount">Amount (Rs)</label>
+        <input id="vendorAmount" type="number" name="amount" min="0.01" step="0.01" required>
+      </div>
+      <div class="form-field"><label for="vendorNote">Bill number or note</label>
+        <input id="vendorNote" name="note" placeholder="Optional">
+      </div>
+      <div class="form-field"><label for="vendorAccount">Paid from</label>
+        <select id="vendorAccount" name="account_id" disabled required>
+          <option value="">Select payment account</option>
+          {% for a in data.accounts %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="form-field full"><button class="accounts-button primary">Save vendor entry</button></div>
+    </form>
+    <script>
+      const vendorMovement = document.getElementById('movement');
+      function toggleVendorAccount() {
+        document.getElementById('vendorAccount').disabled = vendorMovement.value !== 'payment';
+      }
+      vendorMovement.addEventListener('change', toggleVendorAccount);
+      window.addEventListener('pageshow', toggleVendorAccount);
+    </script>
+    <div class="panel-body">
+      {% for v in vendors %}
+      <details style="padding:12px 0;border-top:1px solid #edf1f9">
+        <summary style="cursor:pointer;font-weight:700">{{ v.name }} <span style="float:right">{{ rupees(v.balance) }} payable</span></summary>
+        <div class="table-wrap">
+          <table class="accounts-table">
+            <thead><tr><th>Date</th><th>Entry</th><th>Note</th><th>Previous</th><th>Change</th><th>Payable</th></tr></thead>
+            <tbody>
+              {% for row in v.rows|reverse %}
+              {% set delta = -row.amount if row.movement == 'payment' else row.amount %}
+              <tr><td>{{ row.tx_date }}</td><td>{{ row.movement|capitalize }}{% if row.account %} · {{ row.account }}{% endif %}</td>
+                <td>{{ row.note or '—' }}</td><td>{{ rupees(row.balance - delta) }}</td>
+                <td>{{ '+' if delta > 0 else '−' }} {{ rupees(row.amount) }}</td><td>{{ rupees(row.balance) }}</td></tr>
+              {% else %}<tr><td colspan="6">No entries yet.</td></tr>{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </details>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
   <section class="accounts-panel">
     <div class="panel-head">
       <div>
@@ -444,6 +522,10 @@ function rebuildSubcategories() {
   const subcategorySelect = document.getElementById('subcategorySelect');
   const subcategories = category?.subcategories || [];
   subcategorySelect.innerHTML = subcategories.length
+  subcategorySelect.required = ['Owner Investment', 'Profit Withdrawal'].includes(category?.name);
+  if (subcategorySelect.required) {
+    subcategorySelect.prepend(new Option('Select partner', '', true, true));
+  }
     ? subcategories.map(item => `<option value="${item.id}">${item.name}</option>`).join('')
     : '';
   subcategorySelect.disabled = subcategories.length === 0;

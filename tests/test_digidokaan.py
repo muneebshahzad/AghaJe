@@ -127,3 +127,35 @@ def test_aghaje_routes_digidokaan_tracking(monkeypatch):
     assert not main.is_digidokaan_tracking("LE123456")
     assert main.summarize_tracking_result("22317469504278", [])["status"] == "Booked"
     assert main.summarize_tracking_result("173019652512", [])["status"] == "Booked"
+
+
+def test_pending_uses_latest_source_and_keeps_progress(monkeypatch):
+    monkeypatch.setenv("INITIALIZE_APP", "false")
+    import main
+
+    number = "173019652512"
+    order = {"order_id": "AJ1709", "status": "Booked",
+             "line_items": [{"tracking_number": number, "status": "Booked"}]}
+    monkeypatch.setattr(main, "order_details", [order])
+    monkeypatch.setattr(main, "tracking_summary_cache", {})
+    monkeypatch.setattr(main, "load_order_statuses", lambda: {})
+    monkeypatch.setattr(digidokaan, "configuration", lambda: None)
+
+    def source(day, status):
+        return AsyncMock(return_value=[dict(ConsignmentNo=number, TransactionDate=day,
+                                           ProcessDescForPortal=status)])
+
+    monkeypatch.setattr(digidokaan, "_public_tracking_history",
+                        source("21-11-2026 12:04:00", "Departed From TCS Facility"))
+    monkeypatch.setattr(digidokaan, "_tcs_tracking_history",
+                        source("Thursday Nov 05, 2026 12:18", "Booked"))
+    response = main.app.test_client().get("/pending")
+    assert response.status_code == 200 and b"AJ1709" not in response.data
+    assert order["status"] == "Departed From TCS Facility"
+    for data in ([], [{"ProcessDescForPortal": "Booked"}]):
+        assert main.summarize_tracking_result(number, data)["status"] == order["status"]
+
+    monkeypatch.setattr(digidokaan, "_tcs_tracking_history",
+                        source("Sunday Nov 22, 2026 12:18", "Delivered"))
+    assert main.build_tracking_summary_payload(number)["status"] == "Delivered"
+    assert order["status"] == "Delivered"
