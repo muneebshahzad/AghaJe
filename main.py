@@ -2784,29 +2784,6 @@ def accounts():
     if not admin_portal_is_authenticated():
         return redirect(url_for("admin_portal", section="accounts"))
 
-    if request.method == "POST" and request.form.get("action") == "archive_june":
-        if request.host != "admin.aghaje.com" or request.headers.get("Origin") != "https://admin.aghaje.com" or not session.get("archive_nonce") or request.form.get("nonce") != session.pop("archive_nonce"):
-            return "Invalid session", 403
-        from db import get_conn
-        with get_conn() as conn, conn.cursor() as cur:
-            cur.execute("LOCK TABLE accounts_accounts, accounts_transactions, vendor_entries IN ACCESS EXCLUSIVE MODE")
-            cur.execute("""SELECT count(*), sum(CASE WHEN kind='income' THEN amount ELSE -amount END)
-                           FROM accounts_transactions t JOIN accounts_accounts a ON t.account_id=a.id
-                           WHERE a.name='Bank' AND tx_date BETWEEN '2026-06-29' AND '2026-06-30'""")
-            if cur.fetchone() != (28, 7647):
-                return "June ledger changed", 409
-            cur.execute("CREATE TABLE accounts_before_haider AS TABLE accounts_accounts")
-            cur.execute("""CREATE TABLE transactions_before_haider AS
-                           WITH moved AS (DELETE FROM accounts_transactions
-                             WHERE account_id=(SELECT id FROM accounts_accounts WHERE name='Bank')
-                             AND tx_date BETWEEN '2026-06-29' AND '2026-06-30' RETURNING *)
-                           SELECT * FROM moved""")
-            cur.execute("SELECT count(*) FROM transactions_before_haider")
-            if cur.fetchone()[0] != 28:
-                raise RuntimeError("Archive verification failed")
-        return redirect(url_for("accounts"))
-    session["archive_nonce"] = str(uuid4())
-
     notice = ""
     error_message = ""
     if request.method == "POST":
